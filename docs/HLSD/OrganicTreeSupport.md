@@ -983,8 +983,11 @@ that actually extrude, clipped to each support root's permitted Z band. The
 warning is then refined separately for every instance using those footprints,
 after seam selection and flow multipliers are resolved. This preserves the
 first layer and unmodified portions of partial or disabled seams without using
-zero-delivery ramps as footing. The recorder is active only for hollow Organic
-objects with model roots and a zero-flow Scarf region.
+zero-delivery ramps as footing. The recorder is active for hollow Organic
+objects with model roots where a zero Scarf or small-perimeter flow ratio can
+suppress extrusion. Support generation keeps a small loop as possible footing
+if any nozzle threshold lets it print. The tool plan and exported paths use the
+selected nozzle's threshold. Bridge segments of the loop retain their own flow.
 Changing model perimeters, infill, ironing, Z contouring, role flow ratios or,
 where they decide the top-surface flow as above, fixed nozzle/volume assignments
 invalidates Organic support with model roots so that cleanup and warnings are

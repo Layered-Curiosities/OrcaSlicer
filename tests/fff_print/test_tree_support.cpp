@@ -29,6 +29,7 @@
 #include "test_helpers.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/GCode/ToolOrdering.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintBase.hpp"
@@ -5200,6 +5201,55 @@ TEST_CASE("Organic model footing excludes paths with zero effective role flow", 
     const bool always_applied = role == erTopSolidInfill || role == erBottomSurface || role == erInternalBridgeInfill;
     const size_t expected = ratio == 0. && (always_applied || enabled) ? 1 : 0;
     CHECK(floating_support_islands(object, 0.).size() == expected);
+    CHECK(remove_floating_support_crumbs(object, .1 * scaled<double>(1.) * scaled<double>(1.)) == expected);
+}
+
+TEST_CASE("Organic model footing excludes zero-flow paths only on eligible small loops", "[TreeSupport][Organic][Material][Regression]")
+{
+    const double threshold = GENERATE(0., 1., 2.);
+    const bool enabled = GENERATE(false, true);
+    const ExtrusionRole role = GENERATE(erExternalPerimeter, erOverhangPerimeter);
+    CAPTURE(threshold, enabled, role);
+    auto settings = organic_tdd::config("default");
+    settings.set_deserialize_strict({{"layer_height", .1}, {"initial_layer_print_height", .1},
+        {"support_on_build_plate_only", 0}, {"support_bottom_z_distance", .1},
+        {"layer_change_gcode", "G92 E0\n"}, {"set_other_flow_ratios", enabled},
+        {"small_perimeter_threshold", threshold}, {"small_perimeter_flow_ratio", 0.}});
+
+    Model model;
+    Print print;
+    init_print(std::vector<TriangleMesh>{make_cube(4., 4., .5)}, print, model, settings, nullptr, false);
+    print.process();
+    PrintObject &object = *print.get_object(0);
+    for (Layer *layer : object.layers())
+        for (LayerRegion *region : layer->regions()) {
+            region->perimeters.clear();
+            region->fills.clear();
+        }
+
+    // Each side is 2 mm. The whole 8 mm loop exceeds the circumference at a 1 mm radius.
+    Layer &layer = *object.layers().back();
+    const Points corners = {Point::new_scale(0., 0.), Point::new_scale(2., 0.),
+                            Point::new_scale(2., 2.), Point::new_scale(0., 2.), Point::new_scale(0., 0.)};
+    const Flow model_flow(.22f, .1f, .2f), root_flow(.04f, .1f, .2f);
+    ExtrusionPaths paths;
+    for (size_t i = 1; i < corners.size(); ++i) {
+        ExtrusionPath &path = paths.emplace_back(role, model_flow.mm3_per_mm(), model_flow.width(), model_flow.height());
+        path.polyline = Polyline3(Polyline({corners[i - 1], corners[i]}), 0);
+    }
+    auto *island = new ExtrusionEntityCollection;
+    island->entities.push_back(new ExtrusionLoop(std::move(paths)));
+    layer.regions().front()->perimeters.entities.push_back(island);
+    object.clear_support_layers();
+    SupportLayer &root = *object.add_support_layer(0, 0, .1, layer.print_z + .2);
+    extrusion_entities_append_paths(root.support_fills.entities,
+        Polylines{Polyline({Point::new_scale(1., 0.), Point::new_scale(1.04, 0.)})},
+        erSupportMaterial, root_flow.mm3_per_mm(), root_flow.width(), root_flow.height());
+
+    const size_t expected = enabled && threshold == 2. && role == erExternalPerimeter ? 1 : 0;
+    CHECK(floating_support_islands(object, 0.).size() == expected);
+    const ToolOrdering ordering(object, 0);
+    CHECK(floating_support_islands(object, 0., ordering).size() == expected);
     CHECK(remove_floating_support_crumbs(object, .1 * scaled<double>(1.) * scaled<double>(1.)) == expected);
 }
 

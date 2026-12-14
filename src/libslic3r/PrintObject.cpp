@@ -1960,6 +1960,7 @@ bool PrintObject::invalidate_state_by_config_options(
                 (((opt_key == "top_solid_infill_flow_ratio" || opt_key == "bottom_solid_infill_flow_ratio" ||
                    opt_key == "outer_wall_flow_ratio" || opt_key == "inner_wall_flow_ratio" || opt_key == "overhang_flow_ratio" ||
                    opt_key == "sparse_infill_flow_ratio" || opt_key == "internal_solid_infill_flow_ratio" || opt_key == "gap_fill_flow_ratio" ||
+                   (opt_key == "small_perimeter_flow_ratio" && m_config.set_other_flow_ratios) ||
                    opt_key == "scarf_joint_flow_ratio") && zero_changed()) ||
                  ((opt_key == "seam_slope_type" || opt_key == "seam_slope_conditional" ||
                    opt_key == "scarf_angle_threshold" || opt_key == "scarf_overhang_threshold" || opt_key == "seam_slope_start_height" ||

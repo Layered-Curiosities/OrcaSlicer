@@ -1888,9 +1888,10 @@ static Polygons contoured_material(const ExtrusionPath &path, const double nomin
     return material;
 }
 
-// The heights at which the top surface of a region delivers material, printed with the filament of the given slot.
-static std::vector<double> resolved_top_heights(const PrintObject &object, const Layer &layer, const PrintRegion &region,
-    const ToolOrdering &ordering, int layer_index, const unsigned int slot)
+// The heights at which the modeled path delivers material for the given filament slot.
+template<typename HasFlow>
+static std::vector<double> resolved_model_heights(const PrintObject &object, const Layer &layer, const PrintRegion &region,
+    const ToolOrdering &ordering, int layer_index, const unsigned int slot, const HasFlow &has_flow_at_column)
 {
     const Print &print = *object.print();
     const PrintConfig &printer = print.config();
@@ -1905,7 +1906,7 @@ static std::vector<double> resolved_top_heights(const PrintObject &object, const
                 ExtruderType(printer.extruder_type.get_at(nozzle->extruder_id)), nozzle->extruder_id + 1,
                 config.print_extruder_variant.values, config.print_extruder_id.values)) : 0;
         }
-        return config.top_solid_infill_flow_ratio.get_at(column) != 0.;
+        return has_flow_at_column(column);
     };
     const auto *group = tools.mixed_group_by_slot(slot);
     if (group == nullptr) {
@@ -1953,6 +1954,27 @@ static std::vector<double> resolved_top_heights(const PrintObject &object, const
     return result;
 }
 
+static bool small_perimeters_can_have_zero_flow(const PrintObjectConfig &object, const PrintRegionConfig &region)
+{
+    const auto &thresholds = region.small_perimeter_threshold.values;
+    return object.set_other_flow_ratios && region.small_perimeter_flow_ratio == 0. &&
+        std::any_of(thresholds.begin(), thresholds.end(), [](double threshold) { return threshold > 0.; });
+}
+
+// Preserve the complete loop for the small-perimeter decision.
+template<typename VisitLoop, typename VisitPath>
+static void visit_model_perimeter_paths(const ExtrusionEntity &entity, const VisitLoop &visit_loop, const VisitPath &visit_path)
+{
+    if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
+        for (const ExtrusionEntity *child : collection->entities)
+            visit_model_perimeter_paths(*child, visit_loop, visit_path);
+    } else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity)) {
+        visit_loop(*loop);
+    } else {
+        for_each_extrusion_path(entity, visit_path);
+    }
+}
+
 // The paths of a model layer that deliver material, see model_path_has_flow().
 template<typename Visitor>
 static void visit_model_paths(const PrintObject &object, const Layer &layer, const Visitor &visitor)
@@ -1965,7 +1987,21 @@ static void visit_model_paths(const PrintObject &object, const Layer &layer, con
             if (model_path_has_flow(path, config, object.config(), first, top_has_flow))
                 visitor(path);
         };
-        for_each_extrusion_path(region->perimeters, visit_printed);
+        if (small_perimeters_can_have_zero_flow(object.config(), config)) {
+            const auto &thresholds = config.small_perimeter_threshold.values;
+            visit_model_perimeter_paths(region->perimeters, [&](const ExtrusionLoop &loop) {
+                // A tool or nozzle assignment can change after support generation. Keep any possible footing.
+                const double length = loop.length();
+                const bool suppress = std::all_of(thresholds.begin(), thresholds.end(), [length](double threshold) {
+                    return length <= SMALL_PERIMETER_LENGTH(threshold);
+                });
+                for (const ExtrusionPath &path : loop.paths)
+                    if (!suppress || !is_perimeter(path.role()) || is_bridge(path.role()))
+                        visit_printed(path);
+            }, visit_printed);
+        } else {
+            for_each_extrusion_path(region->perimeters, visit_printed);
+        }
         for_each_extrusion_path(region->fills, visit_printed);
     }
 }
@@ -1989,12 +2025,14 @@ static Polygons model_material(const PrintObject &object, const Layer &layer, co
                 if (cache.nozzle_layers != nullptr)
                     if (const auto index = cache.nozzle_layers->find(&layer); index != cache.nozzle_layers->end())
                         layer_index = index->second;
+                const PrintRegionConfig &config = region->region().config();
                 std::map<unsigned int, std::vector<double>> heights_of;
                 const auto heights = [&](const unsigned int slot) -> const std::vector<double>& {
                     auto found = heights_of.find(slot);
                     if (found == heights_of.end())
                         found = heights_of.emplace(slot,
-                            resolved_top_heights(object, layer, region->region(), *ordering, layer_index, slot)).first;
+                            resolved_model_heights(object, layer, region->region(), *ordering, layer_index, slot,
+                                [&](size_t column) { return config.top_solid_infill_flow_ratio.get_at(column) != 0.; })).first;
                     return found->second;
                 };
                 unsigned int own = (tools.extruder_override == 0 ?
@@ -2005,10 +2043,8 @@ static Polygons model_material(const PrintObject &object, const Layer &layer, co
                 if (const unsigned int resolved = tools.resolve_mixed(own);
                     !tools.extruders.empty() && !tools.has_extruder(resolved) && !tools.is_mixed_slot(resolved))
                     own = tools.extruders.back();
-                const std::vector<double> &own_heights = heights(own);
-                const auto visit = [&](const ExtrusionPath &path, const std::vector<double> &top_heights) {
-                    if (!model_path_has_flow(path, region->region().config(), object.config(),
-                            layer.id() == 0 && std::abs(layer.bottom_z()) < EPSILON, true))
+                const auto visit = [&](const ExtrusionPath &path, const std::vector<double> *path_heights) {
+                    if (!model_path_has_flow(path, config, object.config(), layer.id() == 0 && std::abs(layer.bottom_z()) < EPSILON, true))
                         return;
                     const auto add = [&](double z) {
                         footprint.resolved.emplace_back(&path, z);
@@ -2020,18 +2056,59 @@ static Polygons model_material(const PrintObject &object, const Layer &layer, co
                                 footprint.max_z = std::max(footprint.max_z, z + unscale<double>(point.z()));
                             }
                     };
-                    if (path.role() == erTopSolidInfill) {
-                        for (double z : top_heights)
+                    if (path_heights != nullptr) {
+                        for (double z : *path_heights)
                             add(z);
                     } else
                         add(layer.print_z);
                 };
-                for_each_extrusion_path(region->perimeters,
-                    [&](const ExtrusionPath &path) { visit(path, own_heights); });
-                // The prime tower prints the parts of a copy of an object it flushes into with the filament it changes
-                // to, or with the first or the last filament of the layer, see
-                // WipingExtrusions::mark_wiping_extrusions() and ensure_perimeters_infills_order(). Only the tops
-                // of the copy the footprints hold ask for it.
+                const auto visit_wall = [&](const ExtrusionPath &path) { visit(path, nullptr); };
+                if (small_perimeters_can_have_zero_flow(object.config(), config)) {
+                    const auto available_slot = [&](unsigned int slot) {
+                        const unsigned int resolved = tools.resolve_mixed(slot);
+                        return !tools.extruders.empty() && !tools.has_extruder(resolved) && !tools.is_mixed_slot(resolved) ?
+                            tools.extruders.back() : slot;
+                    };
+                    const auto wall_slot = [&](const ExtrusionEntity &wall) {
+                        const unsigned int filament = tools.extruder_override != 0 ? tools.extruder_override :
+                            (is_inner_wall(wall) ? config.inner_wall_filament_id.value : config.outer_wall_filament_id.value);
+                        return available_slot(filament - 1);
+                    };
+                    const auto visit_wall_entity = [&](const ExtrusionEntity &entity, unsigned int slot) {
+                        visit_model_perimeter_paths(entity, [&](const ExtrusionLoop &loop) {
+                            const double length = loop.length();
+                            const auto wall_heights = resolved_model_heights(object, layer, region->region(), *ordering, layer_index, slot,
+                                [&](size_t column) { return !(length <= SMALL_PERIMETER_LENGTH(config.small_perimeter_threshold.get_at(column))); });
+                            for (const ExtrusionPath &path : loop.paths)
+                                if (is_perimeter(path.role()) && !is_bridge(path.role()))
+                                    visit(path, &wall_heights);
+                                else
+                                    visit_wall(path);
+                        }, visit_wall);
+                    };
+                    for (const ExtrusionEntity *island : region->perimeters.entities) {
+                        const auto *walls = dynamic_cast<const ExtrusionEntityCollection *>(island);
+                        if (walls == nullptr) {
+                            visit_wall_entity(*island, wall_slot(*island));
+                            continue;
+                        }
+                        // G-code splits mixed inner/outer islands before applying the prime tower's overrides.
+                        const auto inner_count = std::count_if(walls->entities.begin(), walls->entities.end(),
+                            [](const ExtrusionEntity *wall) { return is_inner_wall(*wall); });
+                        if (config.outer_wall_filament_id != config.inner_wall_filament_id &&
+                            inner_count > 0 && size_t(inner_count) < walls->entities.size()) {
+                            for (const ExtrusionEntity *wall : walls->entities)
+                                visit_wall_entity(*wall, wall_slot(*wall));
+                        } else {
+                            const int override = flushed ? wiping.extruder_override(island, &object, cache.copy) : -1;
+                            const unsigned int slot = override < 0 ? available_slot(tools.extruder(*walls, region->region())) : unsigned(override);
+                            visit_wall_entity(*island, slot);
+                        }
+                    }
+                } else {
+                    for_each_extrusion_path(region->perimeters, visit_wall);
+                }
+                // The prime tower can send a copy's tops to another filament. Resolve its heights only for top paths.
                 for (const ExtrusionEntity *entity : region->fills.entities) {
                     const std::vector<double> *top_heights = nullptr;
                     for_each_extrusion_path(*entity, [&](const ExtrusionPath &path) {
@@ -2039,7 +2116,7 @@ static Polygons model_material(const PrintObject &object, const Layer &layer, co
                             const int filament = flushed ? wiping.extruder_override(entity, &object, cache.copy) : -1;
                             top_heights = &heights(filament < 0 ? own : unsigned(filament));
                         }
-                        visit(path, top_heights != nullptr ? *top_heights : own_heights);
+                        visit(path, path.role() == erTopSolidInfill ? top_heights : nullptr);
                     });
                 }
             }
@@ -2847,29 +2924,35 @@ std::vector<coordf_t> floating_support_islands(const PrintObject &object, const 
     const std::vector<Polygons> covered = support_covered(object);
     std::vector<coordf_t> floating;
     const coord_t base_span = organic_base_span(object);
-    // The prime tower may print the tops of the copies of an object it flushes into with other filaments than each
-    // other: the support they share stands on nothing where it does so over any of them. Copies whose tops print
-    // with the same filaments stand alike, so one of them is checked for all.
-    std::vector<std::vector<int>> top_filaments(object.instances().size());
-    if (object.config().flush_into_objects && top_filaments.size() > 1)
+    // Copies whose tops and potentially zero-flow walls use the same flushing overrides share the same footing.
+    std::vector<std::vector<int>> copy_filaments(object.instances().size());
+    if (object.config().flush_into_objects && copy_filaments.size() > 1)
         for (const Layer *layer : object.layers()) {
             const WipingExtrusions &wiping = ordering.tools_for_layer(layer->print_z).wiping_extrusions();
-            if (wiping.is_anything_overridden())
-                for (const LayerRegion *region : layer->regions())
-                    for (const ExtrusionEntity *entity : region->fills.entities) {
-                        bool top = false;
-                        for_each_extrusion_path(*entity, [&top](const ExtrusionPath &path) {
-                            top |= path.role() == erTopSolidInfill;
-                        });
-                        if (top)
-                            for (size_t copy = 0; copy < top_filaments.size(); ++copy)
-                                top_filaments[copy].push_back(wiping.extruder_override(entity, &object, copy));
-                    }
+            if (!wiping.is_anything_overridden())
+                continue;
+            const auto record_filaments = [&](const ExtrusionEntity *entity) {
+                for (size_t copy = 0; copy < copy_filaments.size(); ++copy)
+                    copy_filaments[copy].push_back(wiping.extruder_override(entity, &object, copy));
+            };
+            for (const LayerRegion *region : layer->regions()) {
+                for (const ExtrusionEntity *entity : region->fills.entities) {
+                    bool top = false;
+                    for_each_extrusion_path(*entity, [&top](const ExtrusionPath &path) {
+                        top |= path.role() == erTopSolidInfill;
+                    });
+                    if (top)
+                        record_filaments(entity);
+                }
+                if (small_perimeters_can_have_zero_flow(object.config(), region->region().config()))
+                    for (const ExtrusionEntity *island : region->perimeters.entities)
+                        record_filaments(island);
+            }
         }
     std::vector<size_t> copies;
-    for (size_t copy = 0; copy < std::max<size_t>(top_filaments.size(), 1); ++copy)
+    for (size_t copy = 0; copy < std::max<size_t>(copy_filaments.size(), 1); ++copy)
         if (std::none_of(copies.begin(), copies.end(),
-                [&top_filaments, copy](size_t checked) { return top_filaments[checked] == top_filaments[copy]; }))
+                [&copy_filaments, copy](size_t checked) { return copy_filaments[checked] == copy_filaments[copy]; }))
             copies.push_back(copy);
     for (const size_t copy : copies) {
         ModelFootprints model;
@@ -2905,9 +2988,14 @@ static bool final_check_called_for(const PrintObject &object, const bool flushed
     // that prints a top only after the support is generated.
     const bool nozzle_picked_late = flushed ||
         (print.is_BBL_printer() && is_auto_filament_map_mode(print.get_filament_map_mode()));
-    return !config.support_on_build_plate_only && hollow_organic(config) && !on_belt(object) &&
-        (print.has_custom_tool_overrides() || has_any_mixed_filament(print.config().filament_is_mixed.values) ||
-            (nozzle_picked_late && organic_top_flow_depends_on_nozzle(object)));
+    if (config.support_on_build_plate_only || !hollow_organic(config) || on_belt(object))
+        return false;
+    const auto regions = object.all_regions();
+    return print.has_custom_tool_overrides() || has_any_mixed_filament(print.config().filament_is_mixed.values) ||
+        (nozzle_picked_late && organic_top_flow_depends_on_nozzle(object)) ||
+        std::any_of(regions.begin(), regions.end(), [&config](const PrintRegion &region) {
+            return small_perimeters_can_have_zero_flow(config, region.config());
+        });
 }
 
 bool organic_support_needs_final_check(const PrintObject &object)
@@ -3000,8 +3088,9 @@ OrganicScarfFooting::OrganicScarfFooting(Print &print)
         if (config.support_on_build_plate_only || object->support_layers().empty() || on_belt(*object) || !hollow_organic(config))
             continue;
         const auto regions = object->all_regions();
-        if (std::none_of(regions.begin(), regions.end(), [](const PrintRegion &region) {
-                return region.config().scarf_joint_flow_ratio == 0. && region.config().seam_slope_type != SeamScarfType::None;
+        if (std::none_of(regions.begin(), regions.end(), [&config](const PrintRegion &region) {
+                return small_perimeters_can_have_zero_flow(config, region.config()) ||
+                    (region.config().scarf_joint_flow_ratio == 0. && region.config().seam_slope_type != SeamScarfType::None);
             }))
             continue;
         ObjectMaterial material{object, model_footing_gap(*object), {}, {}};
