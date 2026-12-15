@@ -31,6 +31,7 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/GCode/ToolOrdering.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintBase.hpp"
 #include "libslic3r/SlicesToTriangleMesh.hpp"
@@ -5339,7 +5340,7 @@ TEST_CASE("Organic final check runs only where the nozzle assignment can change 
     init_print(std::vector<TriangleMesh>{make_cube(8., 8., 1.)}, print, model, settings, nullptr, false);
     INFO(print.validate().string);
     REQUIRE(print.validate().string.empty());
-    print.is_BBL_printer() = bbl;
+    print.set_machine(Machine::from_bambu_flag(bbl));
     PrintObject &object = *print.get_object(0);
     object.add_support_layer(0, 0, .1, 1.2);
     // A BBL printer assigns the filaments to its nozzles automatically only after the support is generated, and the
@@ -5431,16 +5432,20 @@ TEST_CASE("Model path edits regenerate Organic support only where it stands on t
 
 TEST_CASE("Infill filament edits regenerate support printed with the filament at hand", "[TreeSupport][Regression]")
 {
-    // Support whose base or interface alone prints with the filament at hand merges the two only while the object prints
-    // with one filament: another infill filament changes that, and the support is generated again. With both at hand or
-    // both of their own, or with no support at all, nothing changes for it.
+    // Support whose base or interface alone prints with the filament at hand merges the two only while the object
+    // prints with one filament: another infill filament changes that, and the support is generated again. Support
+    // printed with the filament at hand keeps off the collision volumes of every filament of the plate, which another
+    // infill filament changes too. With both of their own, both at hand and no collision volumes, or no support at all,
+    // nothing changes.
     const int  base_filament      = GENERATE(0, 1);
     const int  interface_filament = GENERATE(0, 1);
     const bool supported          = GENERATE(false, true);
-    CAPTURE(base_filament, interface_filament, supported);
+    const bool collision_volumes  = GENERATE(false, true);
+    CAPTURE(base_filament, interface_filament, supported, collision_volumes);
     auto settings = multifilament_config(2, {{"filament_map_mode", "Manual"}, {"filament_map", "1,2"},
         {"enable_support", supported}, {"support_type", "normal(auto)"}, {"support_filament", base_filament},
-        {"support_interface_filament", interface_filament}});
+        {"support_interface_filament", interface_filament},
+        {"bed_exclude_volumes", collision_volumes ? "0..10;0x0,5x0,5x5,0x5" : ""}});
     Model model;
     Print print;
     init_print(std::vector<TriangleMesh>{make_cube(8., 8., 1.)}, print, model, settings, nullptr, false);
@@ -5449,7 +5454,8 @@ TEST_CASE("Infill filament edits regenerate support printed with the filament at
     settings.set_deserialize_strict({{"sparse_infill_filament_id", 2}});
     print.apply(model, settings);
     CHECK_FALSE(print.get_object(0)->is_step_done(posInfill));
-    const bool regenerated = supported && base_filament != interface_filament;
+    const bool regenerated = supported &&
+        (base_filament != interface_filament || (collision_volumes && base_filament == 0));
     CHECK(print.get_object(0)->is_step_done(posSupportMaterial) == !regenerated);
 }
 
@@ -7119,9 +7125,9 @@ TEST_CASE("Organic Scarf footing update takes a sliver for no island", "[TreeSup
 
 TEST_CASE("Organic support is generated again when another object changes the extruder of the tops", "[TreeSupport][Organic][Material][Regression]")
 {
-    // The tool changes of a plate override the extruder of the only object extruder there is, which removing or adding an
-    // object of another extruder changes. Trees on the build plate only stand on no top, whichever extruder prints it, and
-    // tops both extruders print hold the trees the same.
+    // The tool changes of a plate override the extruder of the only object extruder there is, which removing or adding
+    // an object of another extruder changes. Trees on the build plate only stand on no top, whichever extruder prints
+    // it, and tops both extruders print hold the trees the same.
     const bool adding = GENERATE(false, true);
     const bool plate_only = GENERATE(false, true);
     const std::string ratios = GENERATE("1,0", "1,1");
@@ -7129,7 +7135,8 @@ TEST_CASE("Organic support is generated again when another object changes the ex
     auto settings = multifilament_config(2, {{"layer_change_gcode", "G92 E0\n"}, {"layer_height", .1}, {"initial_layer_print_height", .1},
         {"line_width", .22}, {"enable_support", 1}, {"support_type", "tree(auto)"}, {"support_style", "organic"},
         {"support_on_build_plate_only", plate_only}, {"print_extruder_id", "1,2"},
-        {"print_extruder_variant", "Direct Drive Standard;Direct Drive Standard"}, {"top_solid_infill_flow_ratio", ratios}});
+        {"print_extruder_variant", "Direct Drive Standard;Direct Drive Standard"},
+        {"top_solid_infill_flow_ratio", ratios}});
     size_flush_to_nozzles(settings);
     Model model;
     Print print;
@@ -7256,7 +7263,8 @@ std::pair<bool, bool> prints_pedestal_tops(Print &print, const DynamicPrintConfi
 TEST_CASE("Another nozzle for the tops regenerates Organic support only where one nozzle prints them and another does not", "[TreeSupport][Organic][Material][Regression]")
 {
     // The trees stand on the top of the pedestal where its nozzle delivers material there, however much: where each
-    // nozzle does, or none, another nozzle leaves the support as it is. Kept or generated again, it warns as a fresh one.
+    // nozzle does, or none, another nozzle leaves the support as it is. Kept or generated again, it warns as a fresh
+    // one.
     const std::string ratios = GENERATE("1,1", "0.9,1.1", "0,0", "1,0", "0,1");
     const bool tool_changes = GENERATE(false, true);
     CAPTURE(ratios, tool_changes);
@@ -7472,14 +7480,20 @@ TEST_CASE("Organic support sliced again after a change of print sequence is that
     CHECK_THAT(again.support_length, Catch::Matchers::WithinRel(fresh.support_length, 1e-9));
 }
 
-TEST_CASE("Organic support is generated again when the custom tool overrides switch", "[TreeSupport][Organic][Material][Regression]")
+TEST_CASE("Organic support is generated again when the custom tool overrides switch only where the nozzle of the tops decides", "[TreeSupport][Organic][Material][Regression]")
 {
-    // Enforced support layers generate support with the support itself off.
+    // Enforced support layers generate support with the support itself off. The overrides pick the nozzle that prints a
+    // top, which decides whether the trees stand on it only where the top flow of one nozzle is zero and of the other
+    // not.
     const bool enforced = GENERATE(false, true);
-    CAPTURE(enforced);
+    const std::string ratios = GENERATE("1,1", "1,0");
+    CAPTURE(enforced, ratios);
     auto settings = multifilament_config(2, {{"enable_support", enforced ? 0 : 1}, {"enforce_support_layers", enforced ? 5 : 0},
         {"support_type", "tree(auto)"}, {"support_style", "organic"}, {"support_on_build_plate_only", 0},
-        {"print_sequence", "by object"}});
+        {"print_sequence", "by object"}, {"print_extruder_id", "1,2"},
+        {"print_extruder_variant", "Direct Drive Standard;Direct Drive Standard"},
+        {"top_solid_infill_flow_ratio", ratios}});
+    size_flush_to_nozzles(settings);
     Model model;
     Print print;
     init_print(std::vector<TriangleMesh>{make_cube(8., 8., 1.), make_cube(8., 8., 1.)}, print, model, settings, nullptr, true);
@@ -7493,10 +7507,42 @@ TEST_CASE("Organic support is generated again when the custom tool overrides swi
     print.apply(model, settings);
     REQUIRE(print.has_custom_tool_overrides());
     for (const PrintObject *object : print.objects()) {
-        CHECK_FALSE(object->is_step_done(posSupportMaterial));
+        CHECK(object->is_step_done(posSupportMaterial) == (ratios == "1,1"));
         // validate() compares them for the wipe tower before anything is processed again.
         CHECK(object->slicing_parameters().valid);
     }
+}
+
+TEST_CASE("Organic support is generated again when mixed filaments switch off or where the nozzle of the tops decides", "[TreeSupport][Organic][Material][Regression]")
+{
+    // Mixed filaments call for the final check of the warning. Switched on, they leave the support as it is where each
+    // nozzle delivers material on the top the trees stand on, or none does: the check finds the warning anew. Switched
+    // off, they leave the warning of the last check, which put the tops a mixed filament prints at the heights of its
+    // sublayers, so the support is generated again.
+    const bool mixed = GENERATE(false, true);
+    const std::string ratios = GENERATE("1,1", "0,0", "1,0");
+    CAPTURE(mixed, ratios);
+    const auto config = [&ratios](bool with_mixed) {
+        return nozzle_footing_config({{"filament_is_mixed", with_mixed ? "0,0,1" : "0,0,0"},
+            {"top_surface_filament_id", 1}, {"top_solid_infill_flow_ratio", ratios}});
+    };
+    auto settings = config(mixed);
+    Model model;
+    Print print;
+    init_nozzle_footing_print(print, model, settings, false);
+    INFO(print.validate().string);
+    REQUIRE(print.validate().string.empty());
+    print.process();
+    REQUIRE(print.get_object(0)->is_step_done(posSupportMaterial));
+    settings = config(!mixed);
+    print.apply(model, settings);
+    CHECK(print.get_object(0)->is_step_done(posSupportMaterial) == (!mixed && ratios != "1,0"));
+    print.process();
+    Model fresh_model;
+    Print fresh;
+    init_nozzle_footing_print(fresh, fresh_model, settings, false);
+    fresh.process();
+    CHECK(organic_warns(*print.get_object(0)) == organic_warns(*fresh.get_object(0)));
 }
 
 TEST_CASE("Organic support generated again reads the overhangs of a fresh slice", "[TreeSupport][Organic][Regression]")
@@ -7690,6 +7736,110 @@ TEST_CASE("Organic solid bodies under a dense interface of the same material pri
         // A wall around a solid core leaves a ring between them hollow, where inner trees grow: the band is less than half
         // of the body, though, with the interface over most of it, more than half of what is left beside the interface.
         CHECK(area(diff(offset(diff(body, left), -0.5f * width), material)) > 1. * mm2);
+    }
+}
+
+TEST_CASE("Organic interfaces sharing a shell print across a strip of the body narrower than a line", "[TreeSupport][Organic][Interface][Regression]")
+{
+    // Two parts of a dense interface printed with the base material, as the disc of a tip and the roof beside it, may
+    // leave a strip of the body between them, hollow or filled. The shell lays no wall along it, and the lines of the
+    // interface crossing a strip narrower than a line are not to break over it, nor is the fill of the body to run
+    // there. A wider strip stays the body's, and a slit the body leaves too, as the clearance around the model does,
+    // stays empty. Where the strip meets the outline at a slant, the wall runs in it farther than a line: that stretch
+    // stays the base's, and the interface does not run over it. Nor does it run over another interface printing the
+    // strip, as the base interface beside a roof whose interface is of a filament of its own.
+    using namespace organic_tdd;
+    const auto [lines, slit, edge, based] = GENERATE(table<double, bool, bool, bool>({{.5, false, false, false},
+        {.9, false, false, false}, {2.5, false, false, false}, {.5, true, false, false}, {.9, false, true, false},
+        {.5, false, false, true}}));
+    const std::string pattern = GENERATE("rectilinear", "concentric");
+    const std::string base    = GENERATE("default", "rectilinear");
+    CAPTURE(lines, slit, edge, based, pattern, base);
+    DynamicPrintConfig settings = config("default");
+    settings.set_deserialize_strict({{"layer_height", .1}, {"initial_layer_print_height", .1},
+        {"support_interface_spacing", 0.}, {"support_interface_pattern", pattern}, {"support_base_pattern", base},
+        {"support_base_pattern_spacing", .5}, {"support_angle", 45}, {"support_filament", 0},
+        {"support_interface_filament", 0}, {"tree_support_wall_count", 1}, {"layer_change_gcode", "G92 E0\n"},
+        {"printable_area", "-40x-40,40x-40,40x40,-40x40"}});
+    // Posts far from the bodies, to have an object to slice.
+    TriangleMesh mesh = make_cube(1., 1., 4.), other = mesh;
+    mesh.translate(-20.5f, -.5f, 0.f);
+    other.translate(19.5f, -.5f, 0.f);
+    mesh.merge(other);
+    Model model;
+    Print print;
+    init_print(std::vector<TriangleMesh>{std::move(mesh)}, print, model, settings, nullptr, false);
+    REQUIRE(print.validate().string.empty());
+    PrintObject &object = *print.get_object(0);
+    object.slice();
+    const auto &sp = object.slicing_parameters();
+    SupportParameters params(object);
+    TreeSupport3D::TreeSupportSettings tree{TreeSupport3D::TreeSupportMeshGroupSettings{object}, sp};
+    const double width = params.support_material_flow.width();
+    // A strip across the body, upright, or lying near its top, where it meets the outline at a slant.
+    const double cut = edge ? 3.6 : .3, gap = lines * width;
+    const auto band = [edge = edge](double from, double to) {
+        Polygon rectangle({Point::new_scale(from, -5.), Point::new_scale(to, -5.), Point::new_scale(to, 5.),
+            Point::new_scale(from, 5.)});
+        if (edge)
+            rectangle.rotate(.5 * PI);
+        return Polygons{rectangle};
+    };
+    const Polygons disc{make_circle_num_segments(scale_(4.), 256)};
+    const Polygons body = slit ? diff(disc, band(cut, cut + gap)) : disc;
+    SupportGeneratorLayerStorage storage;
+    SupportGeneratorLayersPtr bases, tops;
+    const size_t count = 6, roof_layer = 3;
+    for (size_t i = 0; i < count; ++ i) {
+        auto &layer = TreeSupport3D::layer_allocate(storage, SupporLayerType::Base, sp, tree, i);
+        layer.polygons = body;
+        bases.push_back(&layer);
+    }
+    auto &roof = TreeSupport3D::layer_allocate(storage, SupporLayerType::TopContact, sp, tree, roof_layer);
+    roof.polygons = union_(diff(body, band(cut, 5.)), intersection(body, band(cut + gap, 5.)));
+    tops.push_back(&roof);
+    // The base interface takes the upper half of the body, and the strip between the parts of the roof below it.
+    SupportGeneratorLayersPtr base_interfaces;
+    if (based) {
+        roof.polygons = intersection(roof.polygons, Polygons{Polygon({Point::new_scale(-5., -5.),
+            Point::new_scale(5., -5.), Point::new_scale(5., 0.), Point::new_scale(-5., 0.)})});
+        auto &layer = TreeSupport3D::layer_allocate(storage, SupporLayerType::Base, sp, tree, roof_layer);
+        layer.polygons = diff(body, roof.polygons);
+        base_interfaces.push_back(&layer);
+    }
+    const SupportGeneratorLayersPtr none;
+    generate_support_layers(object, none, none, tops, bases, none, base_interfaces);
+    generate_support_toolpaths(object.support_layers(), object.config(), params, sp, none, none, tops, bases, none,
+        base_interfaces);
+    Polylines axes, body_axes;
+    Polygons  interface, support;
+    for (const Bead &bead : path_beads(object))
+        if (std::abs(bead.z - roof.print_z) <= geometry_tolerance) {
+            const bool on_interface = bead.role == erSupportMaterialInterface;
+            (on_interface ? axes : body_axes).emplace_back(Polyline({bead.a, bead.b}));
+            append(on_interface ? interface : support, footprint(bead));
+        }
+    REQUIRE_FALSE(axes.empty());
+    // The strip, clear of the walls along the outline of the body, is covered by the beads of the interface, which run
+    // across or along it. Else no line of the interface runs in it: the lines beside it end short of it.
+    const Polygons strip = intersection(band(cut + .1 * gap, cut + .9 * gap), offset(disc, -float(scale_(width))));
+    if (lines < 1. && ! slit && ! based) {
+        CHECK(area(diff(strip, union_(interface))) < .05 * area(strip));
+        CHECK(intersection_pl(body_axes, strip).empty());
+    } else
+        CHECK(intersection_pl(axes, strip).empty());
+    if (edge) {
+        // The stretches of the wall in the strip, about 0.7 mm each, keep their role, and the lines of the interface
+        // end at their edge, not at their axis. Only what lies more than a quarter of a line inside both beads counts:
+        // beads side by side touch along their edges. The round ends of the lines ending at a wall still reach into it,
+        // by about a hundredth of a square millimetre all together; ending at its axis, three to seven times as much.
+        double length = 0.;
+        for (const Polyline &axis : body_axes)
+            length += unscaled<double>(axis.length());
+        CHECK(length > 1.);
+        const float    inside = -.25f * float(scale_(width));
+        const Polygons twice  = intersection(offset(union_(support), inside), offset(union_(interface), inside));
+        CHECK(area(intersection(twice, band(cut, cut + gap))) < .025 * scaled<double>(1.) * scaled<double>(1.));
     }
 }
 

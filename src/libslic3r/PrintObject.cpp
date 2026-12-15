@@ -1814,10 +1814,13 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "top_surface_filament_id"
             || opt_key == "bottom_surface_filament_id") {
             steps.emplace_back(posPrepareInfill);
-            // Support whose base or interface alone prints with the filament at hand merges the two only where the object
-            // prints with one filament, see SupportParameters::can_merge_support_regions.
-            if (this->has_support_material() &&
-                (m_config.support_filament.value == 0) != (m_config.support_interface_filament.value == 0))
+            // Support whose base or interface alone prints with the filament at hand merges the two only where the
+            // object prints with one filament, see SupportParameters::can_merge_support_regions. Support printed with
+            // it keeps off the collision volumes of every filament of the plate, see support_exclusion_filaments().
+            const bool base_at_hand      = m_config.support_filament.value == 0;
+            const bool interface_at_hand = m_config.support_interface_filament.value == 0;
+            if (this->has_support_material() && (base_at_hand != interface_at_hand ||
+                    ((base_at_hand || interface_at_hand) && has_bed_exclude_volumes(m_print->config()))))
                 steps.emplace_back(posSupportMaterial);
         } else if (opt_key == "sparse_infill_density") {
             // One likely wants to reslice only when switching between zero infill to simulate boolean difference (subtracting volumes),
@@ -2012,7 +2015,8 @@ bool PrintObject::invalidate_state_by_config_options(
 bool PrintObject::organic_support_may_stand_on_model() const
 {
     return this->has_support_material() && ! m_config.support_on_build_plate_only && is_tree(m_config.support_type) &&
-        m_config.support_style != smsTreeSlim && m_config.support_style != smsTreeStrong && m_config.support_style != smsTreeHybrid;
+        m_config.support_style != smsTreeSlim && m_config.support_style != smsTreeStrong &&
+        m_config.support_style != smsTreeHybrid;
 }
 
 bool PrintObject::support_reads_top_nozzle() const

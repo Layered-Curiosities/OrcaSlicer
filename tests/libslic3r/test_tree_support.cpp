@@ -105,6 +105,41 @@ TEST_CASE("Organic walls do not change their role for a sliver", "[TreeSupport][
     CHECK_THAT(out.front().second, Catch::Matchers::WithinAbs(9.97, 1e-6));
 }
 
+TEST_CASE("Organic wall loops cut elsewhere keep one piece through their seam", "[TreeSupport][WallTrim][Regression]")
+{
+    using namespace Slic3r;
+    // A loop round a 10 mm square, from a corner back to 0.03 mm short of it: its seam is left open so that its end
+    // does not print over its start. Cut by a region over the middle of the opposite side, it is one open path, and the
+    // two parts that meet at the seam are one piece of it, as the interface splits it and as the fill trims it. A path
+    // ending 0.2 mm from its start leaves more open than a seam does, and its ends are not joined across.
+    const double opening  = GENERATE(0.03, 0.2);
+    const bool   reversed = GENERATE(false, true);
+    CAPTURE(opening, reversed);
+    Polyline loop{ Point(0, 0), Point::new_scale(10., 0.), Point::new_scale(10., 10.), Point::new_scale(0., 10.),
+        Point::new_scale(0., opening) };
+    if (reversed)
+        loop.reverse();
+    const Polygons region{ Polygon{ Point::new_scale(4., 9.), Point::new_scale(6., 9.), Point::new_scale(6., 11.),
+        Point::new_scale(4., 11.) } };
+    const coord_t width = scaled<coord_t>(0.44);
+    const bool    seam  = opening < 0.1;
+    // All of the loop but the 2 mm under the region, the seam printed across.
+    const double printed = 40. - 2. - (seam ? 0. : opening);
+    const auto   length  = [](const Polylines &parts) {
+        double sum = 0.;
+        for (const Polyline &part : parts)
+            sum += unscaled<double>(part.length());
+        return sum;
+    };
+    const auto [inside, outside] = organic_split_wall_axis(loop, region, width);
+    CHECK(inside.size() == 1);
+    CHECK(outside.size() == (seam ? 1 : 2));
+    CHECK_THAT(length(outside), Catch::Matchers::WithinAbs(printed, 1e-3));
+    const Polylines uncovered = organic_uncovered_wall_parts(loop, region, width);
+    CHECK(uncovered.size() == (seam ? 1 : 2));
+    CHECK_THAT(length(uncovered), Catch::Matchers::WithinAbs(printed, 1e-3));
+}
+
 TEST_CASE("Organic inner tree loops are spliced only into the walls they are given", "[TreeSupport][WallTrim][Regression]")
 {
     using namespace Slic3r;

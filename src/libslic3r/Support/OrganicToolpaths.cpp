@@ -558,6 +558,35 @@ static bool at_axis_end(const Polyline &part, const Polyline &axis)
     return is_axis_end(part.first_point()) || is_axis_end(part.last_point());
 }
 
+// A wall that goes round leaves its seam open by a little, so that its end does not print over its start. Cut
+// elsewhere as well, it is an open path through the seam, and the two parts of it that meet there are one piece:
+// apart, they leave a gap in the middle of the wall. A seam is left 0.15 spacings open, see draw_perimeters(): ends
+// farther apart than a fifth of width are not one, and another path may print the stretch between them. A part cut
+// from the axis may come reversed.
+static void join_parts_at_seam(Polylines &parts, const Polyline &axis, coord_t width)
+{
+    if (parts.size() < 2 || (axis.last_point() - axis.first_point()).cast<double>().norm() > 0.2 * double(width))
+        return;
+    const auto find = [&parts](const Point &point, bool at_end) {
+        const auto ends_at = [&point](bool end) {
+            return [&point, end](const Polyline &part) {
+                return (end ? part.last_point() : part.first_point()) == point;
+            };
+        };
+        const auto it = std::find_if(parts.begin(), parts.end(), ends_at(at_end));
+        return it != parts.end() ? it : std::find_if(parts.begin(), parts.end(), ends_at(! at_end));
+    };
+    const auto tail = find(axis.last_point(), true), head = find(axis.first_point(), false);
+    if (tail == parts.end() || head == parts.end() || tail == head)
+        return;
+    if (tail->last_point() != axis.last_point())
+        tail->reverse();
+    if (head->first_point() != axis.first_point())
+        head->reverse();
+    append(tail->points, std::move(head->points));
+    parts.erase(head);
+}
+
 // Whether a run of the axis of a bead outside what holds it hangs: longer than a line and ending in the air or leaving the
 // bead-wide corridor between its bearings, or a straight bridge between bearings longer than the support may span. in_widths
 // is its length in the widths of its bead and in_spans in such bridges, and segment_width the width of the bead along a
@@ -1464,6 +1493,7 @@ Polylines organic_uncovered_wall_parts(const Polyline &axis, const Polygons &cov
         // A piece at an end of the axis continues the wall beyond it.
         if (part.length() >= width || at_axis_end(part, axis))
             parts.emplace_back(std::move(part));
+    join_parts_at_seam(parts, axis, width);
     return parts;
 }
 
@@ -1480,7 +1510,11 @@ std::pair<Polylines, Polylines> organic_split_wall_axis(const Polyline &axis, co
     const Polygons region_near = outlines_near_axis(region, axis);
     const Polygons joined = diff(union_(region_near, slivers(diff_pl(Polylines{ axis }, region_near))),
                                  slivers(intersection_pl(Polylines{ axis }, region_near)));
-    return { intersection_pl(Polylines{ axis }, joined), diff_pl(Polylines{ axis }, joined) };
+    std::pair<Polylines, Polylines> parts{ intersection_pl(Polylines{ axis }, joined),
+                                           diff_pl(Polylines{ axis }, joined) };
+    join_parts_at_seam(parts.first, axis, min_length);
+    join_parts_at_seam(parts.second, axis, min_length);
+    return parts;
 }
 
 // The point a length along a polyline, clamped to its ends, and the index of the segment it lies on.

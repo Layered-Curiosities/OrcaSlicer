@@ -291,6 +291,11 @@ model where the body lies at its least distance from it.
 A wall starts at its seam without the anchor other tree supports turn in along a
 second loop a line inside it, on the infill of the body: inside the walls of an
 Organic body there is no infill, so the anchor would be a hook hanging in the air.
+The seam is left open by a little, so that the end of the wall does not print over
+its start. Where an interface over a part of the wall, or the fill that covers a
+part of it, cuts the wall elsewhere as well, the two parts that meet at the seam
+are printed as one path across it: the wall no longer closes there, and left open
+the seam would be a gap in the middle of it.
 
 Walls-only base patterns print a wall around every hole of the body. Converging
 branches can enclose a cavity that closes towards the bed; the wall around the
@@ -964,9 +969,14 @@ Rebuilding a nozzle assignment refreshes this check even when the support paths
 remain cached.
 Layer tool changes in MultiAsSingle mode also defer the physical choice. Early
 cleanup retains possible material until that override is known, and changing
-the tool-change schedule or its mode regenerates Organic support with model roots
-where the top-surface flow of some variants is zero and of others not: elsewhere
-another nozzle changes no footing, and the support is kept.
+the tool-change schedule, its mode or the mixed filaments regenerates Organic
+support with model roots where the top-surface flow of some variants is zero and
+of others not. Elsewhere another nozzle changes no footing, and the support is
+kept: a final check of the warning that these no longer call for leaves the
+warning that generating the support again would find. The exception is switching
+mixed filaments off altogether, which regenerates every such support: the final
+check puts the tops a mixed filament prints at the heights of its sublayers, so
+the warning it leaves may not be the one generation finds.
 For a sequential job requiring this check, the writer's filament inventory also
 expands virtual mixed slots to their physical components. Otherwise a component
 selected by the plan may be absent from the writer and inherit a different

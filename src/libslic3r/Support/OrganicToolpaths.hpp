@@ -102,11 +102,12 @@ Polylines organic_missed_outlines(const ExPolygons &islands, const ExtrusionEnti
 
 // The parts of a wall axis outside the axes already covered by fill, without dashes: covered
 // stretches shorter than the bead width stay in the wall, and interior uncovered pieces shorter
-// than it are left to the fill.
+// than it are left to the fill. The parts of a loop that meet at its seam are one piece.
 Polylines organic_uncovered_wall_parts(const Polyline &axis, const Polygons &covered_axes, coord_t width);
 
 // The parts of a wall axis inside and outside region. A stretch shorter than min_length between two
-// parts on the other side joins them, so that the wall does not change its role for a dot.
+// parts on the other side joins them, so that the wall does not change its role for a dot. The
+// parts of a loop that meet at its seam are one piece.
 std::pair<Polylines, Polylines> organic_split_wall_axis(const Polyline &axis, const Polygons &region, coord_t min_length);
 
 // The outlines of footing near box, to be offset by delta with join as the whole of footing is offset farther inside

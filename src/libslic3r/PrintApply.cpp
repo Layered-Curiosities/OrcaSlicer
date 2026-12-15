@@ -1723,9 +1723,15 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
         const bool unchanged_automatic_assignment = next_map_mode != nullptr && is_BBL_printer() &&
             is_auto_filament_map_mode(FilamentMapMode(next_map_mode->getInt())) &&
             int(m_config.filament_map_mode.value) == next_map_mode->getInt();
-        if (!unchanged_automatic_assignment)
+        // Mixed filaments call for the final check of the warning, which puts the tops a mixed filament prints at the
+        // heights of its sublayers. Switched off, they leave the warning of the last check, whatever the nozzle.
+        const auto *next_mixed = new_full_config.option<ConfigOptionBools>("filament_is_mixed");
+        const bool mixed_filaments_off = has_any_mixed_filament(m_config.filament_is_mixed.values) &&
+            (next_mixed == nullptr || !has_any_mixed_filament(next_mixed->values));
+        if (!unchanged_automatic_assignment || mixed_filaments_off)
             for (PrintObject *object : m_objects)
-                if (object->support_reads_top_nozzle())
+                if (mixed_filaments_off ? object->organic_support_may_stand_on_model() :
+                                          object->support_reads_top_nozzle())
                     update_apply_status(object->invalidate_step(posSupportMaterial));
     }
     // Publish only after affected workers are stopped. Equal values must leave the backing storage alone.
