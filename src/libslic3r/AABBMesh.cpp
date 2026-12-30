@@ -1,7 +1,6 @@
 #include "AABBMesh.hpp"
 #include "Point.hpp"
 #include <Eigen/Core>
-#include <Execution/ExecutionTBB.hpp>
 
 #include <igl/Hit.h>
 #include <cstddef>

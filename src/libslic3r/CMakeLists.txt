@@ -698,6 +698,7 @@ cmake_policy(POP)
 add_library(libslic3r_cgal STATIC
     CutSurface.hpp CutSurface.cpp
     IntersectionPoints.hpp IntersectionPoints.cpp
+    AABBMesh.hpp AABBMesh.cpp
     MeshBoolean.hpp MeshBoolean.cpp
     MeshRepair.hpp MeshRepair.cpp
     TryCatchSignal.hpp TryCatchSignal.cpp
